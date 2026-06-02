@@ -1,0 +1,6 @@
+[config]
+name="AdPlugin"
+binary_type="local"
+binary="res://addons/taptap_android/android/taptap_plugin.aar"
+[dependencies]
+local=["res://addons/taptap_android/android/dirichlet_ad_4.2.5.0.aar"]

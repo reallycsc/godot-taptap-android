@@ -1,0 +1,7 @@
+<!-- Add android:name=".AdApplication" to the <application> tag in your AndroidManifest.xml -->
+
+<!-- Before: -->
+<!-- <application ...> -->
+
+<!-- After: -->
+<!-- <application android:name=".AdApplication" ...> -->
