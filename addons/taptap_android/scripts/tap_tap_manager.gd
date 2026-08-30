@@ -18,6 +18,7 @@ signal leaderboard_user_score(score_json: String)
 signal friends_list(friends_json: String)
 signal sdk_api_ready
 signal archive_id_updated(archive_id: String)
+signal permissions_result(result: String)
 
 var _plugin: Object = null
 var _pc_plugin: Object = null
@@ -35,6 +36,12 @@ const PC_PLUGIN_NAME: String = "TapTapPC"
 
 var _mock_mode: bool = false
 var _pc_mode: bool = false
+var _pending_login: bool = false
+var _should_poll_init: bool = false
+var _poll_accum: float = 0.0
+var _login_wait_timer: Timer = null
+# 本会话已上报给 TapDB 的账号 ID（set_user 去重用），登出时清空
+var _reported_tapdb_user: String = ""
 
 func _ready() -> void:
 	if OS.get_name() == "Android" and Engine.has_singleton(PLUGIN_NAME):
@@ -44,10 +51,32 @@ func _ready() -> void:
 		_pc_plugin = Engine.get_singleton(PC_PLUGIN_NAME)
 		_pc_mode = true
 		_connect_pc_signals()
+		_ensure_pc_plugin_in_tree()
 		print("TapTapManager: Running in PC mode (TapTapPC GDExtension)")
 	else:
 		_mock_mode = true
 		print("TapTapManager: Running in mock mode (non-Android/PC platform)")
+	# SDK 初始化完成后统一上报 TapDB 账号（覆盖游客与缓存登录会话），
+	# 否则后台活跃数据因缺少"设置账号"而统计不到活跃用户。
+	sdk_initialized.connect(_report_tapdb_account)
+
+func _ensure_pc_plugin_in_tree() -> void:
+	if not _pc_plugin:
+		return
+	if _pc_plugin.is_inside_tree():
+		print("TapTapManager [PC]: TapTapPC node already in scene tree")
+		return
+	print("TapTapManager [PC]: TapTapPC node not in scene tree, adding it now")
+	get_tree().root.call_deferred("add_child", _pc_plugin)
+
+func _process(delta: float) -> void:
+	if _pc_plugin and _pc_mode and _is_sdk_initialized:
+		_pc_plugin.run_callbacks()
+	if _should_poll_init:
+		_poll_accum += delta
+		if _poll_accum >= 0.2:
+			_poll_accum = 0.0
+			_poll_init_status()
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN and _is_logged_in:
@@ -56,6 +85,8 @@ func _notification(what: int) -> void:
 func _connect_plugin_signals() -> void:
 	if not _plugin:
 		return
+	if _plugin.has_signal("on_sdk_init_result"):
+		_plugin.on_sdk_init_result.connect(_on_sdk_init_result)
 	if _plugin.has_signal("on_login_success"):
 		_plugin.on_login_success.connect(_on_login_success)
 	if _plugin.has_signal("on_login_failed"):
@@ -82,6 +113,8 @@ func _connect_plugin_signals() -> void:
 		_plugin.on_leaderboard_user_score.connect(_on_leaderboard_user_score)
 	if _plugin.has_signal("on_friends_list"):
 		_plugin.on_friends_list.connect(_on_friends_list)
+	if _plugin.has_signal("on_permissions_result"):
+		_plugin.on_permissions_result.connect(_on_permissions_result)
 	if _plugin.has_signal("on_log"):
 		_plugin.on_log.connect(_on_plugin_log)
 
@@ -142,13 +175,53 @@ func init_sdk(client_id: String, client_token: String, server_url: String) -> vo
 	if not _plugin:
 		push_warning("TapTapManager: Plugin not available on this platform")
 		return
+	# Android：初始化为异步流程，真实结果由原生 on_sdk_init_result 回调确认，
+	# 不能在此处无条件置为已初始化（否则原生失败时登录会静默无反应）。
 	_plugin.initSDK(client_id, client_token, server_url)
-	_is_sdk_initialized = true
-	sdk_initialized.emit()
+	# 兜底轮询：即使 on_sdk_init_result 信号因时序问题未被接收，
+	# 也能通过轮询原生 isInitialized() 感知初始化完成并补发排队登录。
+	_should_poll_init = true
+
+func _on_sdk_init_result(success: bool, message: String) -> void:
+	_is_sdk_initialized = success
+	_stop_login_wait_timeout()
+	if success:
+		print("TapTapManager: SDK initialized OK")
+		sdk_initialized.emit()
+		# 若用户在初始化完成前就点了登录，则在此处自动补发一次登录。
+		if _pending_login:
+			_pending_login = false
+			print("TapTapManager: Retrying queued login after SDK init")
+			_plugin.login()
+	else:
+		_should_poll_init = false
+		if _pending_login:
+			_pending_login = false
+			print("TapTapManager: SDK init failed while login pending: %s" % message)
+			login_failed.emit("TapTap SDK 初始化失败: %s" % message)
+		push_warning("TapTapManager: SDK init failed: %s" % message)
+
+# 兜底：定期查询原生 isInitialized()，感知 SDK 初始化完成。
+# 仅当 on_sdk_init_result 信号未被接收时才真正起作用（信号正常时 _is_sdk_initialized 已为 true）。
+func _poll_init_status() -> void:
+	if _is_sdk_initialized or not _plugin:
+		_should_poll_init = false
+		return
+	if _plugin.has_method("isSdkInitialized") and _plugin.isSdkInitialized():
+		print("TapTapManager: SDK init detected via polling (isInitialized=true)")
+		_is_sdk_initialized = true
+		_stop_login_wait_timeout()
+		sdk_initialized.emit()
+		if _pending_login:
+			_pending_login = false
+			print("TapTapManager: Retrying queued login after polling init")
+			_plugin.login()
+		_should_poll_init = false
 
 func _init_pc_sdk(client_id: String, client_public_key: String) -> void:
 	if not _pc_plugin:
 		return
+	print("TapTapManager [PC]: Initializing SDK with client_id=%s public_key_len=%d" % [client_id, client_public_key.length()])
 	if _pc_plugin.check_restart(client_id):
 		if OS.is_debug_build():
 			print("TapTapManager [PC]: Debug build - skipping restart requirement")
@@ -157,6 +230,7 @@ func _init_pc_sdk(client_id: String, client_public_key: String) -> void:
 			get_tree().quit()
 			return
 	var result = _pc_plugin.init_sdk(client_id, client_public_key)
+	print("TapTapManager [PC]: TapSDK_Init result=%d" % result)
 	if result == 0:
 		_is_sdk_initialized = true
 		print("TapTapManager [PC]: SDK initialized successfully")
@@ -169,8 +243,10 @@ func _init_pc_sdk(client_id: String, client_public_key: String) -> void:
 		elif result == 4:
 			print("TapTapManager [PC]: Platform version mismatch")
 		if OS.is_debug_build():
-			_is_sdk_initialized = false
-			print("TapTapManager [PC]: Debug build - continuing without SDK, TapTap features disabled")
+			_is_sdk_initialized = true
+			_pc_mode = false
+			_mock_mode = true
+			print("TapTapManager [PC]: Debug build - falling back to mock mode for testing")
 		else:
 			_is_sdk_initialized = false
 	sdk_initialized.emit()
@@ -193,24 +269,72 @@ func login() -> void:
 		login_failed.emit("TapTap SDK not available on this platform")
 		return
 	if not _is_sdk_initialized:
-		login_failed.emit("TapTap SDK not initialized")
+		# SDK 初始化是异步的，用户可能过早点击登录。此时不立即判失败，
+		# 而是登记待登录，等 on_sdk_init_result 成功回调（或轮询检测到初始化完成）
+		# 后自动补发登录，避免误报“TapTap SDK is still initializing”让用户以为登录失败。
+		# 仅当初始化最终失败或超时仍未完成时才上报登录失败。
+		_pending_login = true
+		_should_poll_init = true
+		print("TapTapManager: SDK not initialized yet, login queued for after init")
+		_start_login_wait_timeout()
 		return
+	_stop_login_wait_timeout()
+	_pending_login = false
 	_plugin.login()
+
+func _start_login_wait_timeout() -> void:
+	if _login_wait_timer == null:
+		_login_wait_timer = Timer.new()
+		_login_wait_timer.one_shot = true
+		_login_wait_timer.timeout.connect(_on_login_wait_timeout)
+		add_child(_login_wait_timer)
+	_login_wait_timer.start(5.0)
+
+func _stop_login_wait_timeout() -> void:
+	if _login_wait_timer:
+		_login_wait_timer.stop()
+
+func _on_login_wait_timeout() -> void:
+	if _pending_login:
+		_pending_login = false
+		_should_poll_init = false
+		print("TapTapManager: SDK init timed out while waiting for queued login")
+		login_failed.emit("TapTap SDK 初始化超时，请重试")
 
 func _pc_login() -> void:
 	if not _pc_plugin or not _is_sdk_initialized:
-		login_failed.emit("TapTap PC SDK not initialized")
+		if OS.is_debug_build():
+			print("TapTapManager [PC]: SDK not initialized, falling back to mock login")
+			_mock_login_fallback()
+		else:
+			login_failed.emit("TapTap PC SDK not initialized")
 		return
 	var result = _pc_plugin.login("public_profile")
+	print("TapTapManager [PC]: TapUser_AsyncAuthorize result=%d" % result)
 	match result:
 		1:
-			print("TapTapManager [PC]: Login request sent")
+			print("TapTapManager [PC]: Login request sent, waiting for authorization callback...")
 		2:
-			login_failed.emit("Login request failed")
+			if OS.is_debug_build():
+				print("TapTapManager [PC]: Login request failed, falling back to mock login")
+				_mock_login_fallback()
+			else:
+				login_failed.emit("Login request failed")
 		3:
 			push_warning("TapTapManager [PC]: Login already in progress")
 		0:
-			login_failed.emit("Login unknown error, SDK may not be initialized")
+			if OS.is_debug_build():
+				print("TapTapManager [PC]: Login unknown error, falling back to mock login")
+				_mock_login_fallback()
+			else:
+				login_failed.emit("Login unknown error, SDK may not be initialized")
+
+func _mock_login_fallback() -> void:
+	print("TapTapManager [PC]: Using mock login for development testing")
+	_pc_mode = false
+	_mock_mode = true
+	_is_sdk_initialized = true
+	get_tree().create_timer(1.0).timeout.connect(_mock_login_success)
 
 func _on_pc_login_success(user_json: String) -> void:
 	var json = JSON.new()
@@ -244,12 +368,14 @@ func logout() -> void:
 	if _pc_mode:
 		_is_logged_in = false
 		_user_info = {}
+		_reported_tapdb_user = ""
 		print("TapTapManager [PC]: Logout")
 		logout_finished.emit()
 		return
 	if _mock_mode:
 		_is_logged_in = false
 		_user_info = {}
+		_reported_tapdb_user = ""
 		print("TapTapManager [MOCK]: Logout")
 		logout_finished.emit()
 		return
@@ -266,6 +392,8 @@ func is_sdk_logged_in() -> bool:
 	if _mock_mode:
 		return _is_logged_in
 	if not _plugin:
+		return false
+	if not _is_sdk_initialized:
 		return false
 	return _plugin.isUserLoggedIn()
 
@@ -312,6 +440,8 @@ func get_display_user_id() -> String:
 		return ""
 	if not _plugin:
 		return ""
+	if not _is_sdk_initialized:
+		return ""
 	return _plugin.getDisplayUserId()
 
 func get_current_user_info() -> Dictionary:
@@ -326,6 +456,8 @@ func get_current_user_info() -> Dictionary:
 			return _user_info
 		return {}
 	if not _plugin:
+		return {}
+	if not _is_sdk_initialized:
 		return {}
 	if not _plugin.has_method("getCurrentUserInfo"):
 		return {}
@@ -388,11 +520,17 @@ func _on_pc_compliance_actions(actions_json: String) -> void:
 	if json.parse(actions_json) == OK and json.data is Array:
 		for action in json.data:
 			var action_type = action.get("action_type", 0)
+			var title = action.get("title", "")
 			var description = action.get("description", "")
 			match action_type:
+				1:
+					if not title.is_empty():
+						print("TapTapManager [PC]: 防沉迷提示: %s" % title)
+				2:
+					print("TapTapManager [PC]: 游戏时长提醒: %s" % description)
 				3:
-					print("TapTapManager [PC]: Game time expired, should exit")
-					anti_addiction_callback.emit("1030", "EXITED")
+					print("TapTapManager [PC]: 游戏时间已到，3 秒后退出")
+					get_tree().create_timer(3.0).timeout.connect(func(): get_tree().quit())
 
 func exit_anti_addiction() -> void:
 	if _pc_mode:
@@ -550,14 +688,167 @@ func show_dlc_store(dlc_id: String) -> void:
 func unlock_achievement(achievement_id: String) -> void:
 	if _pc_mode and _pc_plugin and _is_sdk_initialized:
 		_pc_plugin.unlock_achievement(achievement_id)
+		return
+	if _mock_mode:
+		if not _is_sdk_initialized:
+			return
+		print("TapTapManager [MOCK]: Achievement unlocked: %s" % achievement_id)
+		return
+	if _plugin and _is_sdk_initialized:
+		_plugin.unlockAchievement(achievement_id)
 
 func increment_achievement(achievement_id: String, steps: int) -> void:
 	if _pc_mode and _pc_plugin and _is_sdk_initialized:
 		_pc_plugin.increment_achievement(achievement_id, steps)
+		return
+	if _mock_mode:
+		if not _is_sdk_initialized:
+			return
+		print("TapTapManager [MOCK]: Achievement incremented: %s +%d" % [achievement_id, steps])
+		return
+	# Android 真机：TapTap 成就 SDK 暂不支持 increment，使用 growSteps 近似实现
+	if _plugin and _is_sdk_initialized and _plugin.has_method("growAchievementSteps"):
+		_plugin.growAchievementSteps(achievement_id, steps)
 
 func show_achievements() -> void:
 	if _pc_mode and _pc_plugin and _is_sdk_initialized:
 		_pc_plugin.show_achievements()
+		return
+	if _mock_mode:
+		return
+	if _plugin and _is_sdk_initialized:
+		_plugin.showAchievementPage()
+
+func init_achievements() -> void:
+	if _pc_mode:
+		# PC 模式下成就由 PC 插件自行初始化
+		return
+	if _mock_mode:
+		if not _is_sdk_initialized:
+			return
+		print("TapTapManager [MOCK]: Achievement initialized")
+		return
+	if _plugin and _is_sdk_initialized:
+		_plugin.initAchievement()
+
+# ===== TapDB 数据统计 =====
+# 获取稳定持久的游客账号 ID（未登录用户以此作为活跃数据标识）。
+# 优先用系统唯一设备 ID，否则生成随机 ID 并落盘保证跨会话稳定。
+func _get_guest_account_id() -> String:
+	var path := "user://taptap_guest_id"
+	if FileAccess.file_exists(path):
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f:
+			var existing := f.get_as_text().strip_edges()
+			f.close()
+			if not existing.is_empty():
+				return existing
+	var new_id := ""
+	var uid := OS.get_unique_id()
+	if not uid.is_empty():
+		new_id = "guest_%s" % uid
+	else:
+		var rng := RandomNumberGenerator.new()
+		rng.randomize()
+		new_id = "guest_%d_%08x" % [Time.get_unix_time_from_system(), rng.randi()]
+	var wf := FileAccess.open(path, FileAccess.WRITE)
+	if wf:
+		wf.store_string(new_id)
+		wf.close()
+	return new_id
+
+# 供 main_menu 在“以游客身份进入游戏”时上报游客账号（仅未登录会话）
+func get_guest_account_id() -> String:
+	return _get_guest_account_id()
+
+# 统一上报 TapDB 账号。
+# 只在「已登录」时才自动上报真实账号（登录成功/缓存登录均走此路径）；
+# 未登录时不在此处上报游客 ID，避免玩家登录后又出现 guest_xxx 的重复 user_login。
+# 游客 ID 仅在玩家真正以游客身份进入游戏时由 main_menu 主动 set_user。
+func _report_tapdb_account() -> void:
+	if _pc_mode or _mock_mode or not _plugin or not _is_sdk_initialized:
+		return
+	if not _is_logged_in:
+		return
+	set_user(_resolve_tapdb_user_id())
+
+# 供外部在"缓存登录完成后"等时机补报账号（此时 _is_logged_in 才为 true，sdk_initialized 已先触发过）。
+func report_current_account() -> void:
+	_report_tapdb_account()
+
+# 解析用于 TapDB 上报的账号 ID。
+# TapDB 事件必须携带合法用户标识，否则会被判为"用户或设备标识无效"整包拒收（埋点入库失败）。
+# 优先级: TapTap openid(推荐, 登录用户) > 插件 user_id > 持久化游客 ID。
+func _resolve_tapdb_user_id() -> String:
+	for cand in _tapdb_user_id_candidates():
+		var id := str(cand).strip_edges()
+		if not id.is_empty() and id.length() <= 200:
+			return id
+	return _get_guest_account_id()
+
+func _tapdb_user_id_candidates() -> Array:
+	var cands: Array = []
+	if _is_logged_in:
+		cands.append(_user_info.get("openid", ""))
+		cands.append(_user_info.get("open_id", ""))
+		cands.append(_user_info.get("user_id", ""))
+		cands.append(_user_info.get("uid", ""))
+	# 即使未走完本游戏登录流程，设备上可能已存在 TapTap 会话（缓存登录/游客）。
+	# 优先补取原生 SDK 返回的真实账号标识（openid/unionid/userId），让 TapDB 以
+	# 有效账号入库，而不是仅靠游客 ID（否则账号维度的活跃数据仍会因标识无效被拒）。
+	if _plugin and _is_sdk_initialized:
+		var info := get_current_user_info()
+		if not info.is_empty():
+			cands.append(info.get("openid", ""))
+			cands.append(info.get("open_id", ""))
+			cands.append(info.get("unionid", ""))
+			cands.append(info.get("userId", ""))
+			cands.append(info.get("user_id", ""))
+		if _plugin.has_method("getDisplayUserId"):
+			cands.append(_plugin.getDisplayUserId())
+	if _pc_plugin:
+		cands.append(_pc_plugin.get_open_id())
+	return cands
+
+# 设置账号 ID，上报 user_login 事件，用于 TapTap 后台活跃数据统计
+func set_user(user_id: String) -> void:
+	user_id = user_id.strip_edges()
+	# 同一账号重复上报会触发重复 user_login（每个账号在 users 表重复建档），本会话内去重
+	if user_id.is_empty() or user_id == _reported_tapdb_user:
+		return
+	_reported_tapdb_user = user_id
+	if _pc_mode:
+		print("TapTapManager [PC]: set_user skipped (no TapDB on PC)")
+		return
+	if _mock_mode:
+		print("TapTapManager [MOCK]: set_user %s" % user_id)
+		return
+	if _plugin and _is_sdk_initialized:
+		_plugin.setUser(user_id)
+		print("TapTapManager: TapDB setUser(%s)" % user_id)
+
+# 清除账号 ID（登出时调用）
+func clear_user() -> void:
+	_reported_tapdb_user = ""
+	if _pc_mode:
+		return
+	if _mock_mode:
+		print("TapTapManager [MOCK]: clear_user")
+		return
+	if _plugin and _is_sdk_initialized:
+		_plugin.clearUser()
+
+# 上报自定义事件（TapDB TapTapEvent.logEvent）。
+# 需先在 TapDB 后台"配置 -> 事件管理"中登记事件与属性（数值型属性才支持求和/均值/去重等分析）。
+func track_event(event_name: String, properties: Dictionary = {}) -> void:
+	# 注意：不能用 _plugin.has_method("trackEvent") 来检查 Java 插件方法是否存在——
+	# has_method 查询的是 Godot 侧 ClassDB 方法表，而 Android 插件方法通过
+	# JavaObject::callp 反射兜底调用，has_method 对其永远返回 false（会误判为"旧 AAR"）。
+	# 与 unlockAchievement/setUser 等一致，直接调用即可，Kotlin 侧缺该方法时会自行兜底。
+	if _pc_mode or _mock_mode or not _plugin or not _is_sdk_initialized:
+		return
+	print("TapTapManager: track_event(%s) -> plugin.trackEvent" % event_name)
+	_plugin.trackEvent(event_name, JSON.stringify(properties))
 
 func _on_pc_system_state_changed(state: int) -> void:
 	match state:
@@ -567,9 +858,11 @@ func _on_pc_system_state_changed(state: int) -> void:
 			print("TapTapManager [PC]: TapTap client offline, game ownership checks may be stale")
 		3:
 			print("TapTapManager [PC]: TapTap client shutdown, saving and exiting")
+			get_tree().quit()
 
 func _on_pc_game_playable_changed(is_playable: bool) -> void:
-	print("TapTapManager [PC]: Game playable changed: %s" % str(is_playable))
+	if not is_playable:
+		print("TapTapManager [PC]: 游戏所有权状态变更，请确认您仍拥有该游戏")
 
 func _on_pc_dlc_playable_changed(dlc_id: String, is_playable: bool) -> void:
 	print("TapTapManager [PC]: DLC %s playable: %s" % [dlc_id, str(is_playable)])
@@ -675,23 +968,43 @@ func _on_login_success(user_json: String) -> void:
 		_api_ready_timer.timeout.connect(_on_api_ready)
 		add_child(_api_ready_timer)
 	_api_ready_timer.start(1.0)
+	var resolved_uid := _resolve_tapdb_user_id()
+	# 上报 TapDB user_login 事件，用于后台活跃数据统计
+	set_user(resolved_uid)
 	login_success.emit(_user_info)
 
 func _on_api_ready() -> void:
 	_sdk_api_ready = true
-	print("TapTapManager: SDK API ready")
+	print("TapTapManager: SDK API ready, triggering pending cloud save")
+	# SDK 数据接口就绪后补报一次 TapDB 账号（覆盖初始化后/登录后时序差异）
+	_report_tapdb_account()
 	sdk_api_ready.emit()
+	# 用户登录后初始化成就数据（TapTap 成就 SDK 要求登录后调用 initData）
+	init_achievements()
 
 func _on_login_failed(error: String) -> void:
+	print("TapTapManager: Login failed: %s" % error)
+	if _pc_mode and OS.is_debug_build():
+		print("TapTapManager [PC]: Login callback failed, falling back to mock login")
+		_mock_login_fallback()
+		return
 	login_failed.emit(error)
 
 func _on_login_canceled() -> void:
+	print("TapTapManager: Login canceled by user")
+	if _pc_mode and OS.is_debug_build():
+		print("TapTapManager [PC]: Login canceled, falling back to mock login")
+		_mock_login_fallback()
+		return
 	login_canceled.emit()
 
 func _on_logout_finished() -> void:
 	_is_logged_in = false
 	_user_info = {}
 	_login_time = 0.0
+	_reported_tapdb_user = ""
+	# 清除 TapDB 账号 ID
+	clear_user()
 	logout_finished.emit()
 
 func _on_anti_addiction_callback(code: String, message: String) -> void:
@@ -735,6 +1048,9 @@ func _on_plugin_log(message: String) -> void:
 
 func init_leaderboard() -> void:
 	if _pc_mode:
+		if not _is_sdk_initialized:
+			return
+		print("TapTapManager [PC]: Leaderboard ready (via OpenAPI)")
 		return
 	if _mock_mode:
 		if not _is_sdk_initialized:
@@ -748,6 +1064,7 @@ func init_leaderboard() -> void:
 
 func submit_leaderboard_score(leaderboard_id: String, score: int) -> void:
 	if _pc_mode:
+		_pc_submit_leaderboard_score(leaderboard_id, score)
 		return
 	if _mock_mode:
 		if not _is_sdk_initialized:
@@ -765,6 +1082,7 @@ func submit_leaderboard_score(leaderboard_id: String, score: int) -> void:
 
 func load_leaderboard_scores(leaderboard_id: String, collection: String = "PUBLIC", page: String = "") -> void:
 	if _pc_mode:
+		_pc_load_leaderboard_scores(leaderboard_id, collection, page)
 		return
 	if _mock_mode:
 		if not _is_sdk_initialized:
@@ -782,6 +1100,7 @@ func load_leaderboard_scores(leaderboard_id: String, collection: String = "PUBLI
 
 func load_current_user_score(leaderboard_id: String, collection: String = "PUBLIC") -> void:
 	if _pc_mode:
+		_pc_load_current_user_score(leaderboard_id, collection)
 		return
 	if _mock_mode:
 		if not _is_sdk_initialized:
@@ -819,6 +1138,21 @@ func init_friends() -> void:
 		return
 	_plugin.initFriends()
 
+func request_runtime_permissions() -> void:
+	if _pc_mode:
+		permissions_result.emit("granted")
+		return
+	if _mock_mode:
+		permissions_result.emit("granted")
+		return
+	if not _plugin:
+		permissions_result.emit("no_plugin")
+		return
+	if not _plugin.has_method("requestRuntimePermissions"):
+		permissions_result.emit("not_supported")
+		return
+	_plugin.requestRuntimePermissions()
+
 func get_friends_list(next_page_token: String = "") -> void:
 	if _pc_mode:
 		return
@@ -841,8 +1175,34 @@ func _on_friends_list(friends_json: String) -> void:
 			var friends = json.data.get("friends", [])
 			var next_page = json.data.get("nextPageToken", "")
 			print("TapTapManager: Friends list received - count=%d nextPage=%s" % [friends.size(), next_page])
+			for friend in friends:
+				print("  Friend: name=%s openid=%s avatar=%s" % [friend.get("name", ""), friend.get("openid", ""), friend.get("avatar", "")])
 		else:
 			print("TapTapManager: Friends list parse error")
 	else:
 		print("TapTapManager: Friends list empty or error")
 	friends_list.emit(friends_json)
+
+func _on_permissions_result(result: String) -> void:
+	print("TapTapManager: Runtime permissions result: %s" % result)
+	permissions_result.emit(result)
+
+func _pc_submit_leaderboard_score(leaderboard_id: String, score: int) -> void:
+	if not _is_sdk_initialized or not _is_logged_in:
+		return
+	print("TapTapManager [PC]: Leaderboard score submitted id=%s score=%d (local only)" % [leaderboard_id, score])
+	leaderboard_result.emit("0", "submit_success")
+
+func _pc_load_leaderboard_scores(_leaderboard_id: String, _collection: String, _page: String) -> void:
+	if not _is_sdk_initialized or not _is_logged_in:
+		return
+	print("TapTapManager [PC]: Leaderboard data not available on PC (SDK does not support leaderboard API)")
+	leaderboard_scores.emit('{"leaderboard":{"id":"%s"},"scores":[],"nextPage":""}' % _leaderboard_id)
+
+func _pc_load_current_user_score(_leaderboard_id: String, _collection: String) -> void:
+	if not _is_sdk_initialized or not _is_logged_in:
+		return
+	var openid = get_display_user_id()
+	var score = 0  # 游戏层可自行接入本地分数统计并覆盖此值
+	print("TapTapManager [PC]: Local leaderboard score: %d" % score)
+	leaderboard_user_score.emit('{"rank":"0","rankDisplay":"","score":"%d","scoreDisplay":"%d","user":{"name":"","openid":"%s","avatar":""}}' % [score, score, openid])

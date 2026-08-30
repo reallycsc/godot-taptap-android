@@ -68,6 +68,9 @@ dependencies {
     compileOnly 'com.taptap.sdk:tap-cloudsave:4.10.2'
     compileOnly 'com.taptap.sdk:tap-leaderboard-androidx:4.10.2'
     compileOnly 'com.taptap.sdk:tap-relation-lite:4.10.2'
+    compileOnly 'com.taptap.sdk:tap-achievement:4.10.2'
+    compileOnly 'com.taptap.sdk:tap-db:4.10.2'
+    compileOnly 'com.taptap.sdk:tap-initializer-api:4.10.2'
     implementation(name: "dirichlet_ad_4.2.5.0", ext: "aar")
     implementation 'com.squareup.okhttp3:okhttp:3.12.1'
     implementation "com.android.support:appcompat-v7:28.0.0"
